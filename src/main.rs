@@ -11,6 +11,8 @@ mod selection;
 #[cfg(any(windows, test))]
 mod toolbar;
 #[cfg(windows)]
+mod uia;
+#[cfg(windows)]
 mod windows;
 
 #[cfg(windows)]

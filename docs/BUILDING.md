@@ -2,16 +2,11 @@
 
 **GitHub repository:** https://github.com/onecat/rustshot-win
 
-## Obtain a CI-built test ZIP
+## Download a portable ZIP
 
-1. Open https://github.com/onecat/rustshot-win/actions/workflows/windows-ci.yml
-2. Select the latest **green** Windows workflow run.
-3. Under **Artifacts**, download `RustShot-v0.1.0-win-x64-portable`.
-4. Extract the Actions ZIP, then extract the contained `RustShot-v0.1.0-win-x64-portable.zip`.
-5. Run `RustShot.exe` on a Windows 11 x64 desktop. This binary is unsigned; review its provenance before allowing it to run.
+Download the Windows x64 portable ZIP from [GitHub Releases](https://github.com/onecat/rustshot-win/releases/latest). Extract the ZIP and run `RustShot.exe`.
 
-CI baseline: https://github.com/onecat/rustshot-win/actions/runs/38368803609
-Rust 1.99.0 / Windows Server 2022: Clippy, unit tests, Windows MSVC release build and ZIP artifact passed. **No Windows 11 user-interface testing has yet been performed.**
+For CI builds, open [Windows CI](https://github.com/onecat/rustshot-win/actions/workflows/windows-ci.yml) and download the artifact from a successful run. Extract the Actions archive and then the portable ZIP inside it.
 
 ## Build from the repository
 
@@ -23,10 +18,10 @@ cargo test --all-targets
 cargo clippy --all-targets -- -D warnings
 ```
 
-Requires a stable Rust MSVC toolchain, Visual Studio C++ Build Tools, and Windows SDK. The current PoC uses only the Windows system libraries and no Cargo dependencies.
+Requires a stable Rust MSVC toolchain, Visual Studio C++ Build Tools, and the Windows SDK. The build uses the SDK resource compiler to embed the EXE and tray icon. GNU builds use MinGW-w64's resource tools. Control selection uses the Windows UI Automation system APIs.
 
-For screenshot testing, use Alt+A (or Ctrl+Shift+A when occupied), hover to select a window, drag to select an area, Enter to confirm, Esc to cancel. Files are saved under the Pictures known folder, subdirectory RustShot.
+For screenshot testing, use Alt+A (or Ctrl+Shift+A when occupied), hover to select a window, drag to select an area, Enter to confirm, Esc to cancel. Files are saved in the `RustShot` folder next to `RustShot.exe`.
 
-## Release gate
+## Publishing
 
-An Actions green check does **not** imply feature parity, security certification, measured resource usage or Windows 11 compatibility. The initial GDI screenshot backend remains provisional. Test multiple monitors, DPI scaling, protected windows, RDP, clipboard contention, screenshot rendering and repeated hotkey cycles on real Windows machines before declaring a stable release.
+Update the Cargo version and add `docs/releases/v<version>.md` before publishing. Push a branch named `release/v<version>` at the commit to publish. After the Windows checks and build pass, the workflow creates the matching GitHub Release and attaches the portable ZIP.

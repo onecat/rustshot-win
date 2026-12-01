@@ -3,11 +3,12 @@
 use crate::annotations::{self, Annotation, History, Stroke, Tool};
 use std::os::windows::ffi::OsStrExt;
 use crate::geometry::{Point, Rect};
-use crate::selection::Handle as ResizeHandle;
+use crate::selection::{ControlBounds, EditView, HoverPreview};
+use crate::uia;
 use crate::toolbar;
 use crate::png;
 use std::cell::RefCell;
-use std::ffi::c_void;
+use std::ffi::{c_void, OsStr};
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::mem::{size_of, zeroed};
@@ -33,6 +34,16 @@ const WS_POPUP: u32 = 0x80000000;
 const WS_CLIPCHILDREN: u32 = 0x02000000;
 const WS_EX_TOPMOST: u32 = 0x00000008;
 const WS_EX_TOOLWINDOW: u32 = 0x00000080;
+const HWND_TOPMOST: Hwnd = -1;
+const SWP_NOSIZE: u32 = 0x0001;
+const SWP_NOMOVE: u32 = 0x0002;
+const SWP_NOACTIVATE: u32 = 0x0010;
+const SWP_SHOWWINDOW: u32 = 0x0040;
+const MONITOR_DEFAULTTONEAREST: u32 = 2;
+const APP_ICON_RESOURCE: usize = 1;
+const IMAGE_ICON: u32 = 1;
+const SM_CXSMICON: i32 = 49;
+const SM_CYSMICON: i32 = 50;
 const SW_SHOW: i32 = 5;
 const SW_HIDE: i32 = 0;
 const WM_DESTROY: u32 = 0x0002;
@@ -61,9 +72,11 @@ const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_LBUTTONUP: u32 = 0x0202;
 const WM_RBUTTONUP: u32 = 0x0205;
+const WM_CAPTURECHANGED: u32 = 0x0215;
 const WM_CONTEXTMENU: u32 = 0x007B;
 const WM_APP_TRAY: u32 = 0x8000 + 12;
 const VK_ESCAPE: usize = 27;
+const VK_TAB: usize = 9;
 const VK_RETURN: usize = 13;
 const VK_CONTROL: i32 = 17;
 const VK_Z: usize = 0x5A;
@@ -93,6 +106,13 @@ const MAX_CONCURRENT_SAVES: usize = 2;
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]
 struct WinRect { left: i32, top: i32, right: i32, bottom: i32 }
+#[repr(C)]
+struct MonitorInfo {
+    size: u32,
+    monitor: WinRect,
+    work: WinRect,
+    flags: u32,
+}
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct WinPoint { x: i32, y: i32 }
@@ -183,6 +203,7 @@ extern "system" {
     fn ShowWindow(hwnd: Hwnd, cmd: i32) -> i32;
     fn UpdateWindow(hwnd: Hwnd) -> i32;
     fn SetForegroundWindow(hwnd: Hwnd) -> i32;
+    fn SetWindowPos(hwnd: Hwnd, insert_after: Hwnd, x: i32, y: i32, width: i32, height: i32, flags: u32) -> i32;
     fn GetMessageW(msg: *mut Msg, hwnd: Hwnd, min: u32, max: u32) -> i32;
     fn TranslateMessage(msg: *const Msg) -> i32;
     fn DispatchMessageW(msg: *const Msg) -> Lresult;
@@ -190,12 +211,15 @@ extern "system" {
     fn RegisterHotKey(hwnd: Hwnd, id: i32, modifiers: u32, key: u32) -> i32;
     fn UnregisterHotKey(hwnd: Hwnd, id: i32) -> i32;
     fn GetSystemMetrics(index: i32) -> i32;
+    fn MonitorFromRect(rect: *const WinRect, flags: u32) -> Handle;
+    fn GetMonitorInfoW(monitor: Handle, info: *mut MonitorInfo) -> i32;
     fn GetDC(hwnd: Hwnd) -> Hdc;
     fn ReleaseDC(hwnd: Hwnd, dc: Hdc) -> i32;
     fn BeginPaint(hwnd: Hwnd, paint: *mut PaintStruct) -> Hdc;
     fn EndPaint(hwnd: Hwnd, paint: *const PaintStruct) -> i32;
     fn InvalidateRect(hwnd: Hwnd, rect: *const WinRect, erase: i32) -> i32;
     fn SetCapture(hwnd: Hwnd) -> Hwnd;
+    fn GetCapture() -> Hwnd;
     fn ReleaseCapture() -> i32;
     fn SetFocus(hwnd: Hwnd) -> Hwnd;
     fn GetKeyState(key: i32) -> i16;
@@ -209,6 +233,9 @@ extern "system" {
     fn GetForegroundWindow() -> Hwnd;
     fn IsWindow(hwnd: Hwnd) -> i32;
     fn LoadIconW(inst: Handle, name: *const u16) -> Handle;
+    fn LoadImageW(inst: Handle, name: *const u16, kind: u32, width: i32, height: i32,
+        flags: u32) -> Handle;
+    fn DestroyIcon(icon: Handle) -> i32;
     fn LoadCursorW(inst: Handle, name: *const u16) -> Handle;
     fn SetCursor(cursor: Handle) -> Handle;
     fn CreatePopupMenu() -> Handle;
@@ -246,6 +273,7 @@ extern "system" {
     fn SetWorldTransform(dc: Hdc, transform: *const Xform) -> i32;
     fn RestoreDC(dc: Hdc, saved: i32) -> i32;
     fn IntersectClipRect(dc: Hdc, left: i32, top: i32, right: i32, bottom: i32) -> i32;
+    fn ExcludeClipRect(dc: Hdc, left: i32, top: i32, right: i32, bottom: i32) -> i32;
     fn CreateSolidBrush(color: u32) -> Hobj;
     fn SetTextColor(dc: Hdc, color: u32) -> u32;
     fn SetBkMode(dc: Hdc, mode: i32) -> i32;
@@ -265,7 +293,6 @@ extern "system" {
 #[link(name = "shell32")]
 extern "system" {
     fn Shell_NotifyIconW(command: u32, data: *mut NotifyIconData) -> i32;
-    fn SHGetKnownFolderPath(id: *const Guid, flags: u32, token: Handle, path: *mut *mut u16) -> i32;
     fn ShellExecuteW(hwnd: Hwnd, op: *const u16, file: *const u16, params: *const u16, directory: *const u16, show: i32) -> Handle;
 }
 #[link(name = "kernel32")]
@@ -297,10 +324,10 @@ extern "system" {
 extern "system" {
     fn DwmGetWindowAttribute(hwnd: Hwnd, attr: u32, dest: *mut c_void, size: u32) -> i32;
 }
-#[link(name = "ole32")]
-extern "system" { fn CoTaskMemFree(ptr: *mut c_void); }
 
-fn utf16(s: &str) -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() }
+fn utf16(s: impl AsRef<OsStr>) -> Vec<u16> {
+    s.as_ref().encode_wide().chain(std::iter::once(0)).collect()
+}
 fn low_word_signed(l: Lparam) -> i32 { l as u16 as i16 as i32 }
 fn high_word_signed(l: Lparam) -> i32 { (l >> 16) as u16 as i16 as i32 }
 fn bitmap_info(w: i32, h: i32) -> BitmapInfo {
@@ -311,16 +338,23 @@ fn bitmap_info(w: i32, h: i32) -> BitmapInfo {
     }, colors: [0] }
 }
 
-struct Frame { bounds: Rect, pixels: Vec<u8>, windows: Vec<Rect> }
+struct WindowTarget {
+    hwnd: Hwnd,
+    bounds: Rect,
+    controls: Option<Vec<ControlBounds>>,
+}
+
+struct Frame { bounds: Rect, pixels: Vec<u8>, windows: Vec<WindowTarget> }
 struct AppState {
     main: Hwnd,
     overlay: Hwnd,
     frame: Option<Frame>,
-    hover: Option<Rect>,
-    selected: Option<Rect>,
-    dragging: bool,
-    moving: bool,
-    resizing: Option<ResizeHandle>,
+    capture_id: u64,
+    uia: Option<uia::Worker>,
+    hover: HoverPreview,
+    hover_point: Option<Point>,
+    draft: Option<Rect>,
+    editor: Option<EditView>,
     active_annotation: Option<Annotation>,
     text_edit: Hwnd,
     text_font: Hobj,
@@ -333,18 +367,32 @@ struct AppState {
     auto_copy: bool,
     toolbar_hover: Option<usize>,
     history: History,
-    drag_anchor: Point,
-    drag_initial: Rect,
+    drag_anchor: Option<Point>,
     fallback_hotkey: bool,
     restore_focus: Hwnd,
     writers: Vec<thread::JoinHandle<()>>,
 }
 impl AppState {
     fn new() -> Self {
-        Self { main: 0, overlay: 0, frame: None, hover: None, selected: None,
-            dragging: false, moving: false, resizing: None, active_annotation: None, text_edit: 0, text_font: 0, text_anchor: Point::default(),
+        Self { main: 0, overlay: 0, frame: None, capture_id: 0, uia: None,
+            hover: HoverPreview::default(), hover_point: None, draft: None, editor: None,
+            active_annotation: None, text_edit: 0, text_font: 0, text_anchor: Point::default(),
             ime_composing: false,
-            tool: Tool::Select, stroke: Stroke::default(), color_index:0, auto_save:true, auto_copy:true, toolbar_hover: None, history: History::default(), drag_anchor: Point::default(), drag_initial: Rect::default(), fallback_hotkey: false, restore_focus: 0, writers: Vec::new() }
+            tool: Tool::Select, stroke: Stroke::default(), color_index:0, auto_save:true, auto_copy:true, toolbar_hover: None, history: History::default(), drag_anchor: None, fallback_hotkey: false, restore_focus: 0, writers: Vec::new() }
+    }
+
+    fn refresh_hover(&mut self, point: Point) -> bool {
+        if self.editor.is_some() || self.drag_anchor.is_some() { return false; }
+        self.hover_point = Some(point);
+        let root = self.frame.as_ref().and_then(|frame| hit_test(frame, point));
+        if let Some(window) = root.filter(|window| window.controls.is_none()) {
+            if let Some(worker) = &mut self.uia {
+                worker.request(uia::Query { capture: self.capture_id, window: window.hwnd });
+            }
+        }
+        self.hover.update(root.map(|window| {
+            (window.bounds, window.controls.as_deref().unwrap_or_default())
+        }), point)
     }
 }
 thread_local! { static APP: RefCell<AppState> = RefCell::new(AppState::new()); }
@@ -382,56 +430,152 @@ fn capture_desktop() -> Result<Frame, String> {
             return Err("CreateDIBSection failed".into());
         }
         let old = SelectObject(dest, bmp);
+        if old == 0 {
+            DeleteObject(bmp);
+            DeleteDC(dest);
+            ReleaseDC(0, src);
+            return Err("Unable to select the desktop capture bitmap".into());
+        }
         let copied = BitBlt(dest, 0, 0, width, height, src, bounds.left, bounds.top, SRCCOPY | CAPTUREBLT) != 0;
-        let pixels = if copied { std::slice::from_raw_parts(bits as *const u8, count).to_vec() } else { Vec::new() };
-        if old != 0 { SelectObject(dest, old); }
+        // The mapped DIB may only be read after GDI has finished drawing into it.
+        let pixels = if copied && GdiFlush() != 0 {
+            Some(std::slice::from_raw_parts(bits as *const u8, count).to_vec())
+        } else {
+            None
+        };
+        SelectObject(dest, old);
         DeleteObject(bmp);
         DeleteDC(dest);
         ReleaseDC(0, src);
-        if !copied { return Err("BitBlt failed to capture desktop".into()); }
+        let pixels = pixels.ok_or("GDI failed to capture desktop pixels")?;
         Ok(Frame { bounds, pixels, windows: enumerate_windows(bounds) })
     }
 }
 
-unsafe extern "system" fn enumerate_windows_callback(hwnd: Hwnd, value: Lparam) -> i32 {
-    // SAFETY: EnumWindows invokes this callback synchronously; value points to a live Vec<Rect>.
-    let list = &mut *(value as *mut Vec<Rect>);
-    if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 { return 1; }
-    let mut cloaked: u32 = 0;
-    if DwmGetWindowAttribute(hwnd, 14, &mut cloaked as *mut _ as *mut c_void, 4) == 0 && cloaked != 0 {
-        return 1;
+fn visible_window_bounds(hwnd: Hwnd) -> Option<Rect> {
+    unsafe {
+        if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 { return None; }
+        let mut cloaked: u32 = 0;
+        if DwmGetWindowAttribute(hwnd, 14, &mut cloaked as *mut _ as *mut c_void, 4) == 0 && cloaked != 0 {
+            return None;
+        }
+        let mut rect: WinRect = zeroed();
+        if DwmGetWindowAttribute(hwnd, 9, &mut rect as *mut _ as *mut c_void, size_of::<WinRect>() as u32) != 0
+            && GetWindowRect(hwnd, &mut rect) == 0 { return None; }
+        let screen = Rect { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom };
+        (screen.width() >= 30 && screen.height() >= 30).then_some(screen)
     }
-    let mut rect: WinRect = zeroed();
-    if DwmGetWindowAttribute(hwnd, 9, &mut rect as *mut _ as *mut c_void, size_of::<WinRect>() as u32) != 0
-        && GetWindowRect(hwnd, &mut rect) == 0 { return 1; }
-    let screen = Rect { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom };
-    if screen.width() >= 30 && screen.height() >= 30 { list.push(screen); }
-    1
-}
-fn enumerate_windows(bounds: Rect) -> Vec<Rect> {
-    let mut list = Vec::<Rect>::new();
-    // SAFETY: Callback only holds pointer during this synchronous EnumWindows call.
-    unsafe { EnumWindows(Some(enumerate_windows_callback), &mut list as *mut _ as Lparam); }
-    list.into_iter().filter_map(|r| r.intersection(bounds)).collect()
 }
 
-fn hit_test(frame: &Frame, p: Point) -> Option<Rect> {
-    frame.windows.iter().copied().find(|rect| rect.contains(p))
+unsafe extern "system" fn enumerate_windows_callback(hwnd: Hwnd, value: Lparam) -> i32 {
+    // SAFETY: EnumWindows invokes this callback synchronously.
+    let list = &mut *(value as *mut Vec<WindowTarget>);
+    if let Some(bounds) = visible_window_bounds(hwnd) {
+        list.push(WindowTarget { hwnd, bounds, controls: None });
+    }
+    1
 }
-fn local_pos(frame: &Frame, l: Lparam) -> Point {
-    // LPARAM packs signed 16-bit client coordinates and truncates desktop spans
-    // wider than 32767 pixels. GetCursorPos supplies 32-bit virtual-desktop
-    // screen coordinates in this Per-Monitor-V2 DPI-aware process.
-    let mut cursor = WinPoint::default();
-    if unsafe { GetCursorPos(&mut cursor) } != 0 {
-        Point { x: cursor.x, y: cursor.y }
-    } else {
-        Point { x: frame.bounds.left.saturating_add(low_word_signed(l)),
-            y: frame.bounds.top.saturating_add(high_word_signed(l)) }
+
+fn enumerate_windows(bounds: Rect) -> Vec<WindowTarget> {
+    let mut list = Vec::<WindowTarget>::new();
+    unsafe { EnumWindows(Some(enumerate_windows_callback), &mut list as *mut _ as Lparam); }
+    list.into_iter().filter_map(|mut window| {
+        window.bounds = window.bounds.intersection(bounds)?;
+        Some(window)
+    }).collect()
+}
+
+fn hit_test(frame: &Frame, point: Point) -> Option<&WindowTarget> {
+    frame.windows.iter().find(|window| window.bounds.contains(point))
+}
+
+#[test]
+fn front_window_owns_hover_and_async_changes_cannot_move_a_pending_click() {
+    let desktop = Rect { left: -300, top: -240, right: 600, bottom: 600 };
+    let foreground = Rect { left: -50, top: 30, right: 300, bottom: 450 };
+    let covered_control = Rect { left: -30, top: 60, right: 90, bottom: 170 };
+    let point = Point { x: 50, y: 100 };
+    let mut state = AppState::new();
+    state.frame = Some(Frame {
+        bounds: desktop,
+        pixels: Vec::new(),
+        windows: vec![
+            WindowTarget { hwnd: 1, bounds: foreground, controls: None },
+            WindowTarget {
+                hwnd: 2,
+                bounds: desktop,
+                controls: Some(vec![ControlBounds { rect: covered_control, container: true }]),
+            },
+        ],
+    });
+    assert!(state.refresh_hover(point));
+    assert_eq!(state.hover.current(), Some(foreground));
+
+    state.drag_anchor = Some(point);
+    state.frame.as_mut().unwrap().windows[0].controls =
+        Some(vec![ControlBounds { rect: covered_control, container: true }]);
+    assert!(!state.refresh_hover(point));
+    assert_eq!(state.hover.current(), Some(foreground));
+
+    state.drag_anchor = None;
+    assert!(state.refresh_hover(point));
+    assert_eq!(state.hover.current(), Some(covered_control));
+}
+
+fn controls_ready() {
+    let redraw = APP.with(|cell| {
+        let mut state = cell.borrow_mut();
+        let response = state.uia.as_mut()?.ready()?;
+        if response.query.capture == state.capture_id {
+            if let Some(frame) = &mut state.frame {
+                if let Some(window) = frame.windows.iter_mut()
+                    .find(|window| window.hwnd == response.query.window)
+                {
+                    // Discard live data when it no longer describes the frozen window.
+                    let current = visible_window_bounds(window.hwnd)
+                        .and_then(|bounds| bounds.intersection(frame.bounds));
+                    window.controls = Some(if current == Some(window.bounds) {
+                        response.controls
+                    } else {
+                        Vec::new()
+                    });
+                }
+            }
+        }
+        let point = state.hover_point?;
+        state.refresh_hover(point).then_some(state.overlay)
+    });
+    if let Some(overlay) = redraw.filter(|&window| window != 0) {
+        unsafe {
+            InvalidateRect(overlay, null(), 0);
+            UpdateWindow(overlay);
+        }
     }
 }
-fn toolbar_for(selection: Rect, bounds: Rect) -> Rect {
-    toolbar::rect_for(selection, bounds)
+
+fn local_pos(frame: &Frame, l: Lparam) -> Point {
+    // Use the position recorded by this mouse event, especially on release.
+    // Only use the live cursor when the desktop exceeds the LPARAM range.
+    let max_span = i32::from(i16::MAX) + 1;
+    if frame.bounds.width() > max_span || frame.bounds.height() > max_span {
+        let mut cursor = WinPoint::default();
+        if unsafe { GetCursorPos(&mut cursor) } != 0 {
+            return Point { x: cursor.x, y: cursor.y };
+        }
+    }
+    Point { x: frame.bounds.left.saturating_add(low_word_signed(l)),
+        y: frame.bounds.top.saturating_add(high_word_signed(l)) }
+}
+
+#[test]
+fn mouse_event_uses_its_own_position_on_offset_monitor() {
+    let frame = Frame {
+        bounds: Rect { left: -1920, top: -240, right: 1920, bottom: 1080 },
+        pixels: Vec::new(),
+        windows: Vec::new(),
+    };
+    let message_position = 50 | (72 << 16);
+    assert_eq!(local_pos(&frame, message_position), Point { x: -1870, y: -168 });
 }
 
 // Preview uses GDI for low allocation while editing. Export uses the same vector
@@ -485,20 +629,32 @@ unsafe fn preview_annotation(dc: Hdc, a: &Annotation, origin: Point) {
     }
 }
 
-fn paint_annotations(dc: Hdc, frame: &Frame, selection: Rect, history: &History,
+fn paint_annotations(dc: Hdc, frame: &Frame, editor: EditView, history: &History,
     current: Option<&Annotation>) {
-    let origin = Point { x: frame.bounds.left, y: frame.bounds.top };
+    let crop = editor.crop;
+    let origin = Point { x: crop.left, y: crop.top };
+    let transform = Xform {
+        m11: editor.image.width() as f32 / crop.width() as f32,
+        m12: 0.0,
+        m21: 0.0,
+        m22: editor.image.height() as f32 / crop.height() as f32,
+        dx: (editor.image.left - frame.bounds.left) as f32,
+        dy: (editor.image.top - frame.bounds.top) as f32,
+    };
     unsafe {
         let saved = SaveDC(dc);
         if saved == 0 { return; }
-        let area = selection.translated(-origin.x, -origin.y);
-        IntersectClipRect(dc, area.left, area.top, area.right, area.bottom);
+        if SetGraphicsMode(dc, GM_ADVANCED) == 0 || SetWorldTransform(dc, &transform) == 0 {
+            RestoreDC(dc, saved);
+            return;
+        }
+        IntersectClipRect(dc, 0, 0, crop.width(), crop.height());
         let old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
         SetBkMode(dc, TRANSPARENT);
         for (index, a) in history.committed.iter().chain(current).enumerate() {
             if a.tool == Tool::Mosaic {
                 let prior = &history.committed[..index.min(history.committed.len())];
-                preview_mosaic(dc, frame, selection, a, prior);
+                preview_mosaic(dc, frame, crop, a, prior);
                 continue;
             }
             let color = u32::from_le_bytes([a.stroke.bgra[2], a.stroke.bgra[1], a.stroke.bgra[0], 0]);
@@ -506,7 +662,7 @@ fn paint_annotations(dc: Hdc, frame: &Frame, selection: Rect, history: &History,
             if pen == 0 { continue; }
             let old_pen = SelectObject(dc, pen);
             SetTextColor(dc, color);
-            let font = create_annotation_font(a.stroke.width);
+            let font = create_annotation_font(a.stroke.width, 1.0);
             let old_font = if font != 0 { SelectObject(dc, font) } else { 0 };
             preview_annotation(dc, a, origin);
             if font != 0 { SelectObject(dc, old_font); DeleteObject(font); }
@@ -519,9 +675,10 @@ fn paint_annotations(dc: Hdc, frame: &Frame, selection: Rect, history: &History,
 }
 
 
-fn create_annotation_font(width: u8) -> Hobj {
+fn create_annotation_font(width: u8, scale: f32) -> Hobj {
     let face = utf16("Microsoft YaHei UI");
-    let height = -(26 + i32::from(width.saturating_sub(1)) * 2);
+    let base_height = 26 + i32::from(width.saturating_sub(1)) * 2;
+    let height = -((base_height as f32 * scale).round().max(1.0) as i32);
     unsafe {
         CreateFontW(height, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 4, 0, face.as_ptr())
     }
@@ -550,7 +707,7 @@ fn render_text_to_pixels(pixels: &mut [u8], width: u32, height: u32,
         }
         let old_bmp = SelectObject(dc, bmp);
         std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits as *mut u8, pixels.len());
-        let font = create_annotation_font(annotation.stroke.width);
+        let font = create_annotation_font(annotation.stroke.width, 1.0);
         let old_font = if font != 0 { SelectObject(dc, font) } else { 0 };
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, u32::from_le_bytes([
@@ -606,16 +763,22 @@ unsafe fn preview_mosaic(dc: Hdc, frame: &Frame, selection: Rect,
     annotations::render(&mut crop, w as u32, h as u32,
         origin, std::slice::from_ref(a));
     let info = bitmap_info(rect.width(), rect.height());
-    StretchDIBits(dc, rect.left - frame.bounds.left, rect.top - frame.bounds.top,
+    StretchDIBits(dc, rect.left - selection.left, rect.top - selection.top,
         rect.width(), rect.height(), 0, 0, rect.width(), rect.height(),
         crop.as_ptr() as *const c_void, &info, DIB_RGB_COLORS, SRCCOPY);
 }
 
-// A stretched, constant-alpha black bitmap dims the frozen screenshot using
-// only a 1x1 GDI bitmap. No second full-desktop BGRA buffer is retained.
-fn draw_dimming_layer(target: Hdc, width: i32, height: i32) {
-    if width <= 0 || height <= 0 { return; }
+fn paint_frozen_desktop(target: Hdc, frame: &Frame, undimmed: Option<Rect>) {
+    let width = frame.bounds.width();
+    let height = frame.bounds.height();
+    let info = bitmap_info(width, height);
     unsafe {
+        StretchDIBits(target, 0, 0, width, height, 0, 0, width, height,
+            frame.pixels.as_ptr().cast(), &info, DIB_RGB_COLORS, SRCCOPY);
+
+        // Dim the area outside the selection using a single 1x1 black bitmap.
+        // Leaving the original pixels inside the clip keeps the preview and
+        // export aligned without a second bitmap transfer for the selection.
         let source = CreateCompatibleDC(target);
         if source == 0 { return; }
         let bitmap = CreateCompatibleBitmap(target, 1, 1);
@@ -626,14 +789,124 @@ fn draw_dimming_layer(target: Hdc, width: i32, height: i32) {
         let previous = SelectObject(source, bitmap);
         if previous != 0 {
             PatBlt(source, 0, 0, 1, 1, BLACKNESS);
-            AlphaBlend(target, 0, 0, width, height, source, 0, 0, 1, 1,
-                BlendFunction { blend_op: 0, blend_flags: 0,
-                    constant_alpha: 136, alpha_format: 0 });
+            let saved = SaveDC(target);
+            if saved != 0 {
+                if let Some(rect) = undimmed {
+                    ExcludeClipRect(target, rect.left, rect.top, rect.right, rect.bottom);
+                }
+                AlphaBlend(target, 0, 0, width, height, source, 0, 0, 1, 1,
+                    BlendFunction { blend_op: 0, blend_flags: 0,
+                        constant_alpha: 136, alpha_format: 0 });
+                RestoreDC(target, saved);
+            }
             SelectObject(source, previous);
         }
         DeleteObject(bitmap);
         DeleteDC(source);
     }
+}
+
+fn paint_editor_image(target: Hdc, frame: &Frame, editor: EditView) {
+    let image = editor.image.translated(-frame.bounds.left, -frame.bounds.top);
+    let crop = editor.crop;
+    let info = bitmap_info(frame.bounds.width(), frame.bounds.height());
+    // A partial StretchDIBits source rectangle uses a bottom-relative Y offset.
+    unsafe {
+        StretchDIBits(target, image.left, image.top, image.width(), image.height(),
+            crop.left - frame.bounds.left, frame.bounds.bottom - crop.bottom,
+            crop.width(), crop.height(), frame.pixels.as_ptr().cast(), &info,
+            DIB_RGB_COLORS, SRCCOPY);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn frozen_preview_matches_exported_crop() {
+    let (width, height) = (4, 8);
+    let bounds = Rect { left: -20, top: -30, right: -16, bottom: -22 };
+    let selected = Rect { left: -19, top: -29, right: -17, bottom: -27 };
+    let relative = selected.translated(-bounds.left, -bounds.top);
+    let editor = EditView {
+        crop: selected,
+        image: Rect { left: -18, top: -25, right: -16, bottom: -23 },
+        monitor: bounds,
+    };
+    let scaled_editor = EditView {
+        image: Rect { left: -17, top: -24, right: -16, bottom: -23 },
+        ..editor
+    };
+    let mut mosaic = Annotation::begin(Tool::Mosaic,
+        scaled_editor.crop_point(Point { x: -17, y: -24 }));
+    mosaic.update(scaled_editor.crop_point(Point { x: -16, y: -23 }));
+    let mut pixels = Vec::new();
+    for y in 0..height {
+        for x in 0..width {
+            pixels.extend([(10 + 10 * y + x) as u8, 0, 0, 255]);
+        }
+    }
+    APP.with(|cell| {
+        let mut state = cell.borrow_mut();
+        state.frame = Some(Frame { bounds, pixels, windows: Vec::new() });
+        state.editor = Some(editor);
+    });
+
+    let (preview, dimmed, editing_preview, mosaic_preview) = unsafe {
+        let dc = CreateCompatibleDC(0);
+        assert_ne!(dc, 0);
+        let mut bits = null_mut();
+        let bitmap = CreateDIBSection(dc, &bitmap_info(width, height), DIB_RGB_COLORS, &mut bits, 0, 0);
+        assert_ne!(bitmap, 0);
+        assert!(!bits.is_null());
+        let previous = SelectObject(dc, bitmap);
+        assert_ne!(previous, 0);
+        let sample = |x, y| *bits.cast::<u8>().add(((y * width + x) * 4) as usize);
+        APP.with(|cell| {
+            let state = cell.borrow();
+            paint_frozen_desktop(dc, state.frame.as_ref().unwrap(), Some(relative));
+        });
+        assert_ne!(GdiFlush(), 0);
+        let preview = [sample(1, 1), sample(2, 1), sample(1, 2), sample(2, 2)];
+        let dimmed = [sample(0, 1), sample(3, 1), sample(1, 3)];
+        APP.with(|cell| {
+            let state = cell.borrow();
+            let frame = state.frame.as_ref().unwrap();
+            paint_frozen_desktop(dc, frame, None);
+            paint_editor_image(dc, frame, editor);
+        });
+        assert_ne!(GdiFlush(), 0);
+        let editing_preview = [sample(2, 5), sample(3, 5), sample(2, 6), sample(3, 6)];
+        APP.with(|cell| {
+            let state = cell.borrow();
+            let frame = state.frame.as_ref().unwrap();
+            paint_editor_image(dc, frame, scaled_editor);
+            paint_annotations(dc, frame, scaled_editor, &state.history, Some(&mosaic));
+        });
+        assert_ne!(GdiFlush(), 0);
+        let mosaic_preview = sample(3, 6);
+        SelectObject(dc, previous);
+        DeleteObject(bitmap);
+        DeleteDC(dc);
+        (preview, dimmed, editing_preview, mosaic_preview)
+    };
+    let (crop_width, crop_height, crop) = selected_image().unwrap();
+    APP.with(|cell| {
+        let mut state = cell.borrow_mut();
+        state.editor = Some(scaled_editor);
+        state.history.push(mosaic);
+    });
+    let (mosaic_width, mosaic_height, exported_mosaic) = selected_image().unwrap();
+    close_overlay();
+
+    assert_eq!((crop_width, crop_height), (2, 2));
+    assert_eq!((mosaic_width, mosaic_height), (crop_width, crop_height));
+    let (pixels, _) = crop.as_chunks::<4>();
+    let exported: Vec<_> = pixels.iter().map(|pixel| pixel[0]).collect();
+    assert_eq!(preview, [21, 22, 31, 32]);
+    assert_eq!(editing_preview, preview);
+    assert_eq!(preview.as_slice(), exported.as_slice());
+    assert!(dimmed.into_iter().zip([20, 23, 41]).all(|(actual, original)| actual < original));
+    assert_eq!(mosaic_preview, 26);
+    assert!(exported_mosaic.iter().step_by(4).all(|&blue| blue == mosaic_preview));
 }
 
 
@@ -722,13 +995,13 @@ fn tool_for_action(action: usize) -> Option<Tool> {
     }
 }
 
-unsafe fn draw_toolbar_icon(dc: Hdc, bounds: Rect, item: toolbar::Item) {
+unsafe fn draw_toolbar_icon(dc: Hdc, bounds: Rect, glyph: toolbar::Glyph, disabled: bool) {
     use toolbar::Glyph as G;
     let cx = bounds.left + bounds.width() / 2;
     let cy = bounds.top + bounds.height() / 2;
     // COLORREF is 0x00BBGGRR, matching the supplied screenshot's muted ink.
-    let color = if item.action.is_none() { 0x00B0B0B0 } else {
-        match item.glyph {
+    let color = if disabled { 0x00B0B0B0 } else {
+        match glyph {
             G::Cancel => 0x004B4BF0, // WeChat-style red X
             G::Finish => 0x006BC65C, // WeChat-style green check
             _ => 0x00353535,
@@ -756,23 +1029,9 @@ unsafe fn draw_toolbar_icon(dc: Hdc, bounds: Rect, item: toolbar::Item) {
     }
     let old_pen = SelectObject(dc, pen);
     let old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-    match item.glyph {
+    match glyph {
         G::Rectangle => { Rectangle(dc, cx-size+1, cy-size+1, cx+size, cy+size); }
         G::Ellipse => { Ellipse(dc, cx-size, cy-size, cx+size+1, cy+size+1); }
-        G::Emoji => {
-            Ellipse(dc, cx-size, cy-size, cx+size+1, cy+size+1);
-            let dot=CreateSolidBrush(color);
-            if dot!=0 {
-                for x in [cx-4, cx+3] {
-                    let r=WinRect {left:x,top:cy-4,right:x+3,bottom:cy-1};
-                    FillRect(dc,&r,dot);
-                }
-                DeleteObject(dot);
-            }
-            toolbar_line(dc,cx-6,cy+3,cx-3,cy+6);
-            toolbar_line(dc,cx-3,cy+6,cx+3,cy+6);
-            toolbar_line(dc,cx+3,cy+6,cx+6,cy+3);
-        }
         G::Arrow => {
             toolbar_line(dc,cx-size,cy+size,cx+size-1,cy-size+1);
             toolbar_line(dc,cx-1,cy-size+1,cx+size-1,cy-size+1);
@@ -811,52 +1070,6 @@ unsafe fn draw_toolbar_icon(dc: Hdc, bounds: Rect, item: toolbar::Item) {
             TextOutW(dc,cx-5,cy-9,letter.as_ptr(),1);
             if font!=0 {SelectObject(dc,old_font);DeleteObject(font);}
         }
-        G::Translate => {
-            Rectangle(dc,cx-10,cy-3,cx+2,cy+9);
-            Rectangle(dc,cx-1,cy-10,cx+11,cy+3);
-            let font_face=utf16("Segoe UI");
-            let font=CreateFontW(12,0,0,0,500,0,0,0,1,0,0,4,0,font_face.as_ptr());
-            let old_font=if font!=0 {SelectObject(dc,font)}else{0};
-            SetTextColor(dc,color);
-            SetBkMode(dc,TRANSPARENT);
-            let a=utf16("A");
-            let wen=utf16("文");
-            TextOutW(dc,cx+1,cy-9,a.as_ptr(),1);
-            TextOutW(dc,cx-9,cy-2,wen.as_ptr(),1);
-            if font!=0 {SelectObject(dc,old_font);DeleteObject(font);}
-        }
-        G::Ocr => {
-            // Four scan brackets around A, as in the supplied WeChat reference.
-            for (sx,sy) in [(-10,-10),(10,-10),(-10,10),(10,10)] {
-                let inward=if sx<0 {4}else{-4};
-                let vert=if sy<0 {4}else{-4};
-                toolbar_line(dc,cx+sx,cy+sy,cx+sx+inward,cy+sy);
-                toolbar_line(dc,cx+sx,cy+sy,cx+sx,cy+sy+vert);
-            }
-            let a=utf16("A");
-            let face=utf16("Segoe UI");
-            let font=CreateFontW(16,0,0,0,500,0,0,0,1,0,0,4,0,face.as_ptr());
-            let old=if font!=0{SelectObject(dc,font)}else{0};
-            SetTextColor(dc,color);
-            SetBkMode(dc,TRANSPARENT);
-            TextOutW(dc,cx-5,cy-8,a.as_ptr(),1);
-            if font!=0{SelectObject(dc,old);DeleteObject(font);}
-        }
-        G::Scroll => {
-            for v in [-10,10] {
-                toolbar_line(dc,cx+v,cy-9,cx+v,cy-4);
-                toolbar_line(dc,cx+v,cy+4,cx+v,cy+9);
-            }
-            for v in [-9,9] {
-                toolbar_line(dc,cx-10,cy+v,cx-4,cy+v);
-                toolbar_line(dc,cx+4,cy+v,cx+10,cy+v);
-            }
-            toolbar_line(dc,cx,cy-7,cx,cy+7);
-            toolbar_line(dc,cx-4,cy-3,cx,cy-7);
-            toolbar_line(dc,cx+4,cy-3,cx,cy-7);
-            toolbar_line(dc,cx-4,cy+3,cx,cy+7);
-            toolbar_line(dc,cx+4,cy+3,cx,cy+7);
-        }
         G::Undo => {
             toolbar_line(dc,cx-9,cy-2,cx-3,cy-8);
             toolbar_line(dc,cx-9,cy-2,cx-1,cy-2);
@@ -874,26 +1087,6 @@ unsafe fn draw_toolbar_icon(dc: Hdc, bounds: Rect, item: toolbar::Item) {
             toolbar_line(dc,cx-5,cy-1,cx,cy+4);
             toolbar_line(dc,cx+5,cy-1,cx,cy+4);
         }
-        G::Pin => {
-            toolbar_line(dc,cx-5,cy-10,cx+5,cy-10);
-            toolbar_line(dc,cx-5,cy-10,cx-3,cy-3);
-            toolbar_line(dc,cx+5,cy-10,cx+3,cy-3);
-            toolbar_line(dc,cx-3,cy-3,cx-9,cy+4);
-            toolbar_line(dc,cx+3,cy-3,cx+9,cy+4);
-            toolbar_line(dc,cx-9,cy+4,cx+9,cy+4);
-            toolbar_line(dc,cx,cy+4,cx,cy+11);
-        }
-        G::Share => {
-            toolbar_line(dc,cx-8,cy+8,cx-8,cy+1);
-            toolbar_line(dc,cx-8,cy+1,cx-1,cy-4);
-            toolbar_line(dc,cx-1,cy-4,cx+5,cy-4);
-            toolbar_line(dc,cx+5,cy-4,cx+5,cy-10);
-            toolbar_line(dc,cx+5,cy-10,cx+11,cy-2);
-            toolbar_line(dc,cx+11,cy-2,cx+5,cy+5);
-            toolbar_line(dc,cx+5,cy+5,cx+5,cy);
-            toolbar_line(dc,cx+5,cy,cx,cy);
-            toolbar_line(dc,cx,cy,cx-8,cy+8);
-        }
         G::Cancel => {
             toolbar_line(dc,cx-8,cy-8,cx+8,cy+8);
             toolbar_line(dc,cx+8,cy-8,cx-8,cy+8);
@@ -909,11 +1102,10 @@ unsafe fn draw_toolbar_icon(dc: Hdc, bounds: Rect, item: toolbar::Item) {
     if saved != 0 { RestoreDC(dc, saved); }
 }
 
-fn paint_stroke_palette(dc: Hdc, selection: Rect, desktop: Rect,
+fn paint_stroke_palette(dc: Hdc, bar: Rect, monitor: Rect, origin: Point,
     color_index: usize, stroke_width: u8) {
-    let bar=toolbar_for(selection,desktop);
-    let palette=toolbar::palette_rect(bar,desktop);
-    let p=palette.translated(-desktop.left,-desktop.top);
+    let palette = toolbar::palette_rect(bar, monitor);
+    let p = palette.translated(-origin.x, -origin.y);
     unsafe {
         let saved=SaveDC(dc);
         if saved==0 {return;}
@@ -961,28 +1153,24 @@ fn paint_stroke_palette(dc: Hdc, selection: Rect, desktop: Rect,
     }
 }
 
-fn draw_toolbar(dc: Hdc, selection: Rect, desktop: Rect, active: Tool,
-    hover: Option<usize>, can_undo: bool, _can_redo: bool) {
-    let bar = toolbar_for(selection, desktop);
-    let origin = Point { x: desktop.left, y: desktop.top };
+fn draw_toolbar(dc: Hdc, bar: Rect, monitor: Rect, origin: Point, active: Tool,
+    hover: Option<usize>, can_undo: bool) {
     let local = bar.translated(-origin.x, -origin.y);
     unsafe {
         let saved = SaveDC(dc);
         if saved == 0 { return; }
-        let radius = if toolbar::is_compact(desktop) { 11 } else { 16 };
+        let radius = if toolbar::is_compact(monitor) { 11 } else { 16 };
         // Soft one-pixel outline and low elevation, matching supplied images.
         toolbar_rounded(dc, Rect {
             left: local.left + 1, top: local.top + 3,
             right: local.right + 1, bottom: local.bottom + 3,
         }, radius, 0x00C9C9C9, 0x00C9C9C9);
         toolbar_rounded(dc, local, radius, 0x00FFFFFF, 0x00E8E8E8);
-        let all = toolbar::items(bar);
-        for (slot, item) in all.iter().copied().enumerate() {
+        for (slot, item) in toolbar::ITEMS.iter().enumerate() {
             let Some(cell) = toolbar::slot_rect(bar, slot) else { continue; };
             let rect = cell.translated(-origin.x, -origin.y);
-            let chosen = item.action.and_then(tool_for_action).is_some_and(|tool| tool == active);
-            let disabled = item.action.is_none() ||
-                (item.glyph == toolbar::Glyph::Undo && !can_undo);
+            let chosen = tool_for_action(item.action).is_some_and(|tool| tool == active);
+            let disabled = item.glyph == toolbar::Glyph::Undo && !can_undo;
             if chosen || (hover == Some(slot) && !disabled) {
                 let padded = Rect { left: rect.left + 2, top: rect.top + 1,
                     right: rect.right - 2, bottom: rect.bottom - 1 };
@@ -991,17 +1179,12 @@ fn draw_toolbar(dc: Hdc, selection: Rect, desktop: Rect, active: Tool,
                     toolbar_rounded(dc, padded, radius, fill, fill);
                 }
             }
-            // The undo action is disabled while empty even though still visible.
-            let mut icon = item;
-            if item.glyph == toolbar::Glyph::Undo && !can_undo {
-                icon.action = None;
-            }
-            draw_toolbar_icon(dc, rect, icon);
+            draw_toolbar_icon(dc, rect, item.glyph, disabled);
         }
 
-        for &(left,right) in toolbar::separators(bar) {
+        for after_gap in toolbar::SEPARATORS {
             let (Some(a), Some(b)) =
-                (toolbar::slot_rect(bar, left), toolbar::slot_rect(bar, right))
+                (toolbar::slot_rect(bar, after_gap - 1), toolbar::slot_rect(bar, after_gap))
             else { continue; };
             let x = (a.right + b.left)/2 - origin.x;
             let brush = CreateSolidBrush(0x00DCDCDC);
@@ -1016,18 +1199,20 @@ fn draw_toolbar(dc: Hdc, selection: Rect, desktop: Rect, active: Tool,
         // WeChat displays labels under the bar, unless there is no room.
         if let Some(index) = hover {
             if let Some(cell) = toolbar::slot_rect(bar, index) {
-                let label = all[index].label;
-                // Chinese glyphs are much wider than ASCII at -16 character
-                // height; avoid clipping longer disabled-action tooltips.
+                let label = toolbar::ITEMS[index].label;
+                // Estimate the width of Chinese and ASCII glyphs separately.
                 let text_width: i32 = label.chars()
                     .map(|ch| if ch.is_ascii() { 9 } else { 17 }).sum();
-                let width = (text_width + 35).clamp(72, 300).min(desktop.width());
+                let width = (text_width + 35).clamp(72, 300).min(monitor.width());
                 let left = (cell.left + cell.width()/2 - width/2)
-                    .clamp(desktop.left, desktop.right.saturating_sub(width));
-                let y = if bar.bottom.saturating_add(39) <= desktop.bottom {
-                    bar.bottom + 4
+                    .clamp(monitor.left, monitor.right.saturating_sub(width));
+                let controls_bottom = if active == Tool::Select { bar.bottom } else {
+                    toolbar::palette_rect(bar, monitor).bottom.max(bar.bottom)
+                };
+                let y = if controls_bottom.saturating_add(39) <= monitor.bottom {
+                    controls_bottom + 4
                 } else {
-                    bar.top.saturating_sub(37).max(desktop.top)
+                    bar.top.saturating_sub(37).max(monitor.top)
                 };
                 let tip = Rect { left: left-origin.x, top: y-origin.y,
                     right: left+width-origin.x, bottom: y+32-origin.y };
@@ -1065,70 +1250,53 @@ fn paint_overlay(hwnd: Hwnd) {
                 // In allocation failure, paint directly so the app remains
                 // functional; normal operation always uses the backbuffer.
                 let dc = surface.as_ref().map_or(screen_dc, |p| p.dc);
-                let info = bitmap_info(width, height);
-                StretchDIBits(dc, 0, 0, frame.bounds.width(), frame.bounds.height(), 0, 0,
-                frame.bounds.width(), frame.bounds.height(), frame.pixels.as_ptr() as *const c_void,
-                &info, DIB_RGB_COLORS, SRCCOPY);
-            draw_dimming_layer(dc, frame.bounds.width(), frame.bounds.height());
-            let active = state.selected.or(state.hover);
-            if let Some(selection) = active.and_then(|s| s.intersection(frame.bounds)) {
-                let rel = selection.translated(-frame.bounds.left, -frame.bounds.top);
-                StretchDIBits(dc, rel.left, rel.top, rel.width(), rel.height(),
-                    rel.left, rel.top, rel.width(), rel.height(),
-                    frame.pixels.as_ptr() as *const c_void, &info, DIB_RGB_COLORS, SRCCOPY);
-                // Match the reference green crop stroke and eight small solid
-                // edge handles; the old white squares were visibly incorrect.
-                let border_color = if toolbar::is_compact(frame.bounds) {
-                    0x0019AD1A // RGB(26,173,25): compact reference
-                } else {
-                    0x0080BC5F // RGB(95,188,128): wide reference
-                };
-                let pen = CreatePen(PS_SOLID, 2, border_color);
-                if pen != 0 {
-                    let old_pen = SelectObject(dc, pen);
-                    let old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-                    Rectangle(dc, rel.left, rel.top, rel.right, rel.bottom);
-                    SelectObject(dc, old_brush);
-                    SelectObject(dc, old_pen);
-                    DeleteObject(pen);
+                let origin = Point { x: frame.bounds.left, y: frame.bounds.top };
+                let draft = if state.drag_anchor.is_some() { state.draft } else { state.hover.current() };
+                let undimmed = draft.map(|rect| rect.translated(-origin.x, -origin.y));
+                paint_frozen_desktop(dc, frame, undimmed);
+
+                if let Some(editor) = state.editor {
+                    paint_editor_image(dc, frame, editor);
+                    paint_annotations(dc, frame, editor, &state.history, state.active_annotation.as_ref());
                 }
-                // Enlarge the top-left screenshot dimensions from v0.6, keeping the same anchor.
-                SetBkMode(dc, TRANSPARENT);
-                SetTextColor(dc, 0x00FFFFFF);
-                let caption = format!("{} x {}", selection.width(), selection.height());
-                let label = utf16(&caption);
-                let face = utf16("Segoe UI");
-                let font = CreateFontW(-23,0,0,0,600,0,0,0,1,0,0,4,0,face.as_ptr());
-                let old_font = if font != 0 { SelectObject(dc, font) } else { 0 };
-                TextOutW(dc, rel.left + 1, rel.top.saturating_sub(31).max(0),
-                    label.as_ptr(), label.len() as i32 - 1);
-                if font != 0 { SelectObject(dc, old_font); DeleteObject(font); }
-                if state.selected.is_some() {
-                    paint_annotations(dc, frame, selection, &state.history,
-                        state.active_annotation.as_ref());
-                    let handle_brush = CreateSolidBrush(border_color);
-                    if handle_brush != 0 {
-                        for handle in ResizeHandle::ALL {
-                            let center = handle.center(selection);
-                            let x = center.x - frame.bounds.left;
-                            let y = center.y - frame.bounds.top;
-                            let mark = WinRect { left: x - 3, top: y - 3,
-                                right: x + 4, bottom: y + 4 };
-                            FillRect(dc, &mark, handle_brush);
-                        }
-                        DeleteObject(handle_brush);
+                let active = state.editor.map(|editor| (editor.crop, editor.image))
+                    .or_else(|| draft.map(|rect| (rect, rect)));
+                if let Some((crop, image)) = active {
+                    let border = image.translated(-origin.x, -origin.y);
+                    let pen = CreatePen(PS_SOLID, 2, 0x0080BC5F);
+                    if pen != 0 {
+                        let old_pen = SelectObject(dc, pen);
+                        let old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+                        Rectangle(dc, border.left, border.top, border.right, border.bottom);
+                        SelectObject(dc, old_brush);
+                        SelectObject(dc, old_pen);
+                        DeleteObject(pen);
                     }
 
-                    draw_toolbar(dc, selection, frame.bounds, state.tool,
-                        state.toolbar_hover, !state.history.committed.is_empty(),
-                        !state.history.undone.is_empty());
-                    if state.tool != Tool::Select {
-                        paint_stroke_palette(dc,selection,frame.bounds,
-                            state.color_index,state.stroke.width);
+                    SetBkMode(dc, TRANSPARENT);
+                    SetTextColor(dc, 0x00FFFFFF);
+                    let caption = utf16(format!("{} x {}", crop.width(), crop.height()));
+                    let face = utf16("Segoe UI");
+                    let font = CreateFontW(-23,0,0,0,600,0,0,0,1,0,0,4,0,face.as_ptr());
+                    let old_font = if font != 0 { SelectObject(dc, font) } else { 0 };
+                    let min_y = state.editor.map_or(0, |editor| editor.monitor.top - origin.y);
+                    TextOutW(dc, border.left + 1, border.top.saturating_sub(31).max(min_y),
+                        caption.as_ptr(), caption.len() as i32 - 1);
+                    if font != 0 {
+                        SelectObject(dc, old_font);
+                        DeleteObject(font);
                     }
                 }
-            }
-            if surface.is_some() {
+                if let Some(editor) = state.editor {
+                    let bar = toolbar::rect_for(editor.image, editor.monitor);
+                    draw_toolbar(dc, bar, editor.monitor, origin, state.tool, state.toolbar_hover,
+                        !state.history.committed.is_empty());
+                    if state.tool != Tool::Select {
+                        paint_stroke_palette(dc, bar, editor.monitor, origin,
+                            state.color_index, state.stroke.width);
+                    }
+                }
+                if surface.is_some() {
                     // BeginPaint clips the destination to rc_paint. Present
                     // only invalidated pixels after ALL rendering is complete.
                     let update = ps.rc_paint;
@@ -1147,7 +1315,7 @@ fn paint_overlay(hwnd: Hwnd) {
 
 fn alert(hwnd: Hwnd, message: &str) {
     let msg = utf16(message);
-    let title = utf16("RustShot v0.8.0");
+    let title = utf16(concat!("RustShot v", env!("CARGO_PKG_VERSION")));
     // SAFETY: UTF-16 buffers are NUL terminated for the duration of MessageBoxW.
     unsafe { MessageBoxW(hwnd, msg.as_ptr(), title.as_ptr(), 0x30); }
 }
@@ -1162,10 +1330,16 @@ fn start_capture() {
         let mut state = cell.borrow_mut();
         state.restore_focus = if previous == state.main { 0 } else { previous };
     });
+    // Freeze the screen before showing or activating our window. Activation
+    // can dismiss transient system UI such as the hidden tray icons popup.
     match capture_desktop() {
         Ok(frame) => {
             let bounds = frame.bounds;
-            APP.with(|s| { s.borrow_mut().frame = Some(frame); });
+            APP.with(|cell| {
+                let mut state = cell.borrow_mut();
+                state.capture_id = state.capture_id.wrapping_add(1);
+                state.frame = Some(frame);
+            });
             let name = utf16("RustShotOverlay");
             // SAFETY: The class is registered in run() and the module instance remains loaded.
             let hwnd = unsafe { CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
@@ -1177,7 +1351,26 @@ fn start_capture() {
                 return;
             }
             APP.with(|s| s.borrow_mut().overlay = hwnd);
-            unsafe { ShowWindow(hwnd, SW_SHOW); UpdateWindow(hwnd); SetForegroundWindow(hwnd); SetFocus(hwnd); }
+            let shown = unsafe {
+                SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW)
+            };
+            if shown == 0 {
+                close_overlay();
+                alert(0, "Unable to show screenshot overlay.");
+                return;
+            }
+            unsafe {
+                SetForegroundWindow(hwnd);
+                SetFocus(hwnd);
+                let mut cursor = WinPoint::default();
+                if GetCursorPos(&mut cursor) != 0 {
+                    APP.with(|cell| {
+                        cell.borrow_mut().refresh_hover(Point { x: cursor.x, y: cursor.y });
+                    });
+                }
+                UpdateWindow(hwnd);
+            }
         }
         Err(err) => alert(0, &format!("Capture failed: {err}")),
     }
@@ -1190,11 +1383,11 @@ fn close_overlay() {
     let hwnd = APP.with(|cell| {
         let mut s = cell.borrow_mut();
         s.frame = None;
-        s.selected = None;
-        s.hover = None;
-        s.dragging = false;
-        s.moving = false;
-        s.resizing = None;
+        s.editor = None;
+        s.draft = None;
+        s.hover = HoverPreview::default();
+        s.hover_point = None;
+        s.drag_anchor = None;
         s.active_annotation = None;
         s.text_edit = 0;
         s.ime_composing = false;
@@ -1218,8 +1411,7 @@ fn selected_image() -> Option<(u32, u32, Vec<u8>)> {
     APP.with(|cell| {
         let state = cell.borrow();
         let frame = state.frame.as_ref()?;
-        let rect = state.selected?.intersection(frame.bounds)?;
-        if rect.width() < 1 || rect.height() < 1 { return None; }
+        let rect = state.editor?.crop;
         let mut crop = Vec::with_capacity(rect.width() as usize * rect.height() as usize * 4);
         let left = (rect.left - frame.bounds.left) as usize;
         let top = (rect.top - frame.bounds.top) as usize;
@@ -1273,27 +1465,18 @@ fn put_clipboard(owner: Hwnd, width: u32, height: u32, data: &[u8]) -> Result<()
     }
 }
 
-const FOLDERID_PICTURES: Guid = Guid {
-    d1: 0x33E28130, d2: 0x4E1E, d3: 0x4676,
-    d4: [0x83, 0x5A, 0x98, 0x39, 0x5C, 0x3B, 0xC3, 0xBB],
-};
 fn output_folder() -> io::Result<PathBuf> {
-    // SAFETY: SHGetKnownFolderPath returns a CoTaskMemAlloc'ed string, freed once after copy.
-    unsafe {
-        let mut ptr: *mut u16 = null_mut();
-        let status = SHGetKnownFolderPath(&FOLDERID_PICTURES, 0, 0, &mut ptr);
-        if status < 0 || ptr.is_null() { return Err(io::Error::other("Pictures known folder unavailable")); }
-        let mut len = 0;
-        while *ptr.add(len) != 0 { len += 1; }
-        let owned = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
-        CoTaskMemFree(ptr as *mut c_void);
-        Ok(PathBuf::from(owned).join("RustShot"))
-    }
+    let executable = std::env::current_exe()?;
+    let directory = executable.parent()
+        .ok_or_else(|| io::Error::other("Executable directory unavailable"))?;
+    let folder = directory.join("RustShot");
+    fs::create_dir_all(&folder)?;
+    Ok(folder)
 }
 
 fn save_png(width: u32, height: u32, pixels: &[u8]) -> io::Result<PathBuf> {
-    let folder = output_folder()?;
-    fs::create_dir_all(&folder)?;
+    // Use the Windows extended path for the final no-replace MoveFileW call.
+    let folder = fs::canonicalize(output_folder()?)?;
     let mut now: SystemTime = unsafe { zeroed() };
     unsafe { GetLocalTime(&mut now); }
     let base = format!("Screenshot_{:04}-{:02}-{:02}_{:02}-{:02}-{:02}_{:03}",
@@ -1314,8 +1497,8 @@ fn save_png(width: u32, height: u32, pixels: &[u8]) -> io::Result<PathBuf> {
         if let Err(err) = result { let _ = fs::remove_file(&temporary); return Err(err); }
         // Win32 MoveFileW refuses to replace an existing destination, preventing a
         // cross-thread collision from overwriting an earlier screenshot.
-        let from = utf16(&temporary.to_string_lossy());
-        let to = utf16(&path.to_string_lossy());
+        let from = utf16(&temporary);
+        let to = utf16(&path);
         if unsafe { MoveFileW(from.as_ptr(), to.as_ptr()) } != 0 { return Ok(path); }
         let err = io::Error::last_os_error();
         let _ = fs::remove_file(&temporary);
@@ -1325,7 +1508,7 @@ fn save_png(width: u32, height: u32, pixels: &[u8]) -> io::Result<PathBuf> {
     Err(io::Error::new(io::ErrorKind::AlreadyExists, "Too many filename collisions"))
 }
 
-fn finish_capture() {
+fn finish_capture(save_requested: bool) {
     commit_text_edit();
     let picture = selected_image();
     let (owner,auto_copy,auto_save) = APP.with(|cell| {
@@ -1335,7 +1518,7 @@ fn finish_capture() {
     close_overlay();
     let Some((w,h,pixels))=picture else {return};
     let copied = if auto_copy {Some(put_clipboard(owner,w,h,&pixels))} else {None};
-    if auto_save {
+    if save_requested || auto_save {
         // Release finished writers; never queue more than two full BGRA crops.
         let oldest=APP.with(|cell| {
             let mut app=cell.borrow_mut();
@@ -1363,18 +1546,17 @@ fn finish_capture() {
     }
 }
 
-fn start_text_edit(overlay: Hwnd) {
+fn start_text_edit(overlay: Hwnd, position: Point) {
     cancel_text_edit();
-    let (position, bounds) = APP.with(|cell| {
+    let editor_bounds = APP.with(|cell| {
         let state = cell.borrow();
-        let bounds = state.frame.as_ref().map(|f| f.bounds).unwrap_or_default();
-        (state.drag_anchor, bounds)
+        Some((state.editor?, state.frame.as_ref()?.bounds))
     });
-    if bounds.width() <= 0 || bounds.height() <= 0 { return; }
-    let x = (position.x - bounds.left).clamp(0, (bounds.width() - 1).max(0));
-    let y = (position.y - bounds.top).clamp(0, (bounds.height() - 1).max(0));
-    let width = 300.min((bounds.width() - x).max(1));
-    let height = 40.min((bounds.height() - y).max(1));
+    let Some((editor, bounds)) = editor_bounds else { return; };
+    let width = 300.min(editor.monitor.width());
+    let height = 40.min(editor.monitor.height());
+    let x = position.x.min(editor.monitor.right - width) - bounds.left;
+    let y = position.y.min(editor.monitor.bottom - height) - bounds.top;
     let class = utf16("EDIT");
     unsafe {
         let edit = CreateWindowExW(0, class.as_ptr(), utf16("").as_ptr(),
@@ -1384,9 +1566,10 @@ fn start_text_edit(overlay: Hwnd) {
         APP.with(|cell| {
             let mut state = cell.borrow_mut();
             state.text_edit = edit;
-            state.text_anchor = position;
+            state.text_anchor = editor.crop_point(position);
             state.ime_composing = false;
-            state.text_font = create_annotation_font(state.stroke.width);
+            let scale = (editor.image.height() as f32 / editor.crop.height() as f32).max(0.5);
+            state.text_font = create_annotation_font(state.stroke.width, scale);
             if state.text_font != 0 {
                 SendMessageW(edit, WM_SETFONT, state.text_font as Wparam, 1);
             }
@@ -1471,52 +1654,35 @@ fn handle_text_edit_key(message: &Msg) -> bool {
 }
 
 fn mouse_down(hwnd: Hwnd, l: Lparam) {
+    let position = APP.with(|cell| {
+        cell.borrow().frame.as_ref().map(|frame| local_pos(frame, l))
+    });
+    let Some(point) = position else { return; };
     let action = APP.with(|cell| {
         let mut state = cell.borrow_mut();
-        let Some(frame) = &state.frame else { return 0usize; };
-        let point = local_pos(frame, l);
-        let bounds = frame.bounds;
-        if let Some(selection) = state.selected {
-            let bar = toolbar_for(selection, bounds);
-            if state.tool != Tool::Select {
-                if let Some(slot) = toolbar::palette_hit(bar, bounds, point) {
-                    return 30 + slot;
-                }
-            }
-            if bar.contains(point) {
-                // The gaps between WeChat-style button groups are inert.
-                return toolbar::action_at(bar, point).unwrap_or(21);
+        let Some(editor) = state.editor else {
+            state.refresh_hover(point);
+            state.drag_anchor = Some(point);
+            return 0;
+        };
+        let bar = toolbar::rect_for(editor.image, editor.monitor);
+        if state.tool != Tool::Select {
+            if let Some(slot) = toolbar::palette_hit(bar, editor.monitor, point) {
+                return 30 + slot;
             }
         }
-
-        state.drag_anchor = point;
-        state.resizing = None;
-        state.moving = false;
-        if let Some(selection) = state.selected {
-            if let Some(handle) = ResizeHandle::hit_test(selection, point) {
-                state.resizing = Some(handle);
-                state.drag_initial = selection;
-                // Resize only changes the crop boundary. Previous annotations
-                // remain in desktop coordinates and are clipped to the new crop.
-                state.tool = Tool::Select;
-            } else if selection.contains(point) {
-                if state.tool == Tool::Select {
-                    state.moving = true;
-                    state.drag_initial = selection;
-                    // The annotations move with the crop on mousemove, instead
-                    // of being discarded when the user repositions a capture.
-                } else if state.tool == Tool::Text {
-                    return 20;
-                } else {
-                    state.active_annotation = Some(Annotation::begin(state.tool, point).with_stroke(state.stroke));
-                }
-            } else {
-                state.selected = None;
-                state.history.clear();
-                state.tool = Tool::Select;
-            }
+        if bar.contains(point) {
+            return toolbar::action_at(bar, point).unwrap_or(21);
         }
-        state.dragging = true;
+        if !editor.image.contains(point) || state.tool == Tool::Select {
+            return 21;
+        }
+        if state.tool == Tool::Text {
+            return 20;
+        }
+        let anchor = editor.crop_point(point);
+        state.active_annotation = Some(Annotation::begin(state.tool, anchor).with_stroke(state.stroke));
+        state.toolbar_hover = None;
         0
     });
     match action {
@@ -1541,10 +1707,11 @@ fn mouse_down(hwnd: Hwnd, l: Lparam) {
             APP.with(|cell| { cell.borrow_mut().history.redo(); });
             unsafe { InvalidateRect(hwnd, null(), 0); }
         }
-        10 => finish_capture(),
+        10 => finish_capture(false),
         11 => close_overlay(),
-        20 => start_text_edit(hwnd),
-        21 => {}, // disabled toolbar items / group separators are inert
+        toolbar::SAVE_ACTION => finish_capture(true),
+        20 => start_text_edit(hwnd, point),
+        21 => {}, // Inert area in the locked editor.
         30..=37 => {
             APP.with(|cell| {
                 let mut state = cell.borrow_mut();
@@ -1558,105 +1725,132 @@ fn mouse_down(hwnd: Hwnd, l: Lparam) {
             });
             unsafe { InvalidateRect(hwnd, null(), 0); }
         },
-        _ => { unsafe { SetCapture(hwnd); } }
+        _ => unsafe {
+            SetCapture(hwnd);
+            if GetCapture() != hwnd { cancel_drag(hwnd); }
+        }
+    }
+}
+
+fn cancel_drag(hwnd: Hwnd) {
+    let changed = APP.with(|cell| {
+        let mut state = cell.borrow_mut();
+        let selecting = state.drag_anchor.take().is_some();
+        let drawing = state.active_annotation.take().is_some();
+        if selecting {
+            state.draft = None;
+            state.hover = HoverPreview::default();
+            state.hover_point = None;
+        }
+        selecting || drawing
+    });
+    if changed {
+        unsafe { InvalidateRect(hwnd, null(), 0); }
     }
 }
 
 fn update_overlay_cursor() {
-    // System cursors are shared handles (LoadCursorW); do not delete them.
+    // System cursors are shared handles (LoadCursorW).
     let id = APP.with(|cell| {
         let state = cell.borrow();
-        let Some(frame) = &state.frame else { return 32515usize; }; // crosshair
+        let Some(editor) = state.editor else { return 32515usize; }; // crosshair
         let mut pointer = WinPoint::default();
-        if unsafe { GetCursorPos(&mut pointer) } == 0 { return 32515; }
-        let p = Point { x: pointer.x, y: pointer.y };
-        let Some(sel) = state.selected else { return 32515; };
-        let bar=toolbar_for(sel,frame.bounds);
-        if bar.contains(p) {
-            let action = toolbar::action_at(bar, p);
-            let clickable = action.is_some_and(|id|
+        if unsafe { GetCursorPos(&mut pointer) } == 0 { return 32512; }
+        let point = Point { x: pointer.x, y: pointer.y };
+        let bar = toolbar::rect_for(editor.image, editor.monitor);
+        if bar.contains(point) {
+            let clickable = toolbar::action_at(bar, point).is_some_and(|id|
                 id != 8 || !state.history.committed.is_empty());
             return if clickable { 32649 } else { 32512 }; // hand or arrow
         }
-        if state.tool != Tool::Select && toolbar::palette_rect(bar,frame.bounds).contains(p) {
-            return 32649; // palette swatches remain clickable
+        if state.tool != Tool::Select && toolbar::palette_rect(bar, editor.monitor).contains(point) {
+            return 32649;
         }
-        if let Some(handle) = ResizeHandle::hit_test(sel,p) {
-            return match handle {
-                ResizeHandle::NorthWest | ResizeHandle::SouthEast => 32642,
-                ResizeHandle::NorthEast | ResizeHandle::SouthWest => 32643,
-                ResizeHandle::West | ResizeHandle::East => 32644,
-                ResizeHandle::North | ResizeHandle::South => 32645,
-            };
+        if editor.image.contains(point) {
+            match state.tool {
+                Tool::Select => 32512, // arrow
+                Tool::Text => 32513, // I-beam
+                _ => 32515, // crosshair
+            }
+        } else {
+            32512
         }
-        if sel.contains(p) && state.tool == Tool::Select { 32646 } // move
-        else { 32515 } // crosshair
     });
     unsafe { SetCursor(LoadCursorW(0, id as *const u16)); }
 }
 
 fn mouse_move(hwnd: Hwnd, l: Lparam) {
     let changed = APP.with(|cell| {
-        let mut s = cell.borrow_mut();
-        let Some(frame) = &s.frame else { return false; };
+        let mut state = cell.borrow_mut();
+        let Some(frame) = &state.frame else { return false; };
         let point = local_pos(frame, l);
-        let bounds = frame.bounds;
-        let before = (s.selected, s.hover, s.toolbar_hover,
-            s.active_annotation.as_ref().and_then(|a| a.points.last().copied()));
-        if s.dragging {
-            if let Some(annotation) = &mut s.active_annotation {
+        if let Some(editor) = state.editor {
+            if let Some(annotation) = &mut state.active_annotation {
+                let point = editor.crop_point(point);
+                let changed = annotation.points.last().copied() != Some(point);
                 annotation.update(point);
-            } else if let Some(handle) = s.resizing {
-                s.selected = Some(handle.resize(s.drag_initial, point, bounds));
-            } else if s.moving {
-                let moved = crate::selection::move_crop(
-                    s.drag_initial, s.drag_anchor, point, bounds);
-                if let Some(previous) = s.selected {
-                    // Delta must use the CLAMPED crop, otherwise annotations
-                    // drift at monitor boundaries and after repeated drags.
-                    let (dx, dy) = crate::selection::crop_delta(previous, moved);
-                    s.history.translate(dx, dy);
-                }
-                s.selected = Some(moved);
-            } else {
-                s.selected = Rect::from_points(s.drag_anchor, point).intersection(bounds);
+                return changed;
             }
-        } else if s.selected.is_none() {
-            s.hover = hit_test(frame, point);
+            let hover = toolbar::slot_at(toolbar::rect_for(editor.image, editor.monitor), point);
+            return std::mem::replace(&mut state.toolbar_hover, hover) != hover;
         }
-        s.toolbar_hover = if let Some(selection) = s.selected {
-            if !s.dragging {
-                toolbar::slot_at(toolbar_for(selection, bounds), point)
-            } else { None }
-        } else { None };
-        let after = (s.selected, s.hover, s.toolbar_hover,
-            s.active_annotation.as_ref().and_then(|a| a.points.last().copied()));
-        before != after
+        if let Some(anchor) = state.drag_anchor {
+            let draft = Rect::from_points(anchor, point).intersection(frame.bounds);
+            std::mem::replace(&mut state.draft, draft) != draft
+        } else {
+            state.refresh_hover(point)
+        }
     });
-    // Moving inside the same hovered window is not a visual change.
-    // Skip full-desktop redraws when neither selection nor annotation changed.
     if changed { unsafe { InvalidateRect(hwnd, null(), 0); } }
 }
 
 fn mouse_up(hwnd: Hwnd, l: Lparam) {
-    APP.with(|cell| {
-        let mut s = cell.borrow_mut();
-        if !s.dragging { return; }
-        s.dragging = false;
-        let adjusting = s.moving || s.resizing.is_some();
-        s.moving = false;
-        s.resizing = None;
-        if let Some(annotation) = s.active_annotation.take() {
-            s.history.push(annotation);
-        } else if !adjusting {
-            let Some(frame) = &s.frame else { return; };
-            let point = local_pos(frame, l);
-            if s.selected.map(|r| r.width() < 4 || r.height() < 4).unwrap_or(true) {
-                s.selected = hit_test(frame, point);
-            }
+    let changed = APP.with(|cell| {
+        let state = &mut *cell.borrow_mut();
+        let Some(frame) = &state.frame else { return false; };
+        let point = local_pos(frame, l);
+        if let Some(editor) = state.editor {
+            let Some(mut annotation) = state.active_annotation.take() else { return false; };
+            annotation.update(editor.crop_point(point));
+            state.history.push(annotation);
+            return true;
         }
+        let bounds = frame.bounds;
+        let Some(anchor) = state.drag_anchor.take() else { return false; };
+        let crop = Rect::from_points(anchor, point).intersection(bounds)
+            .filter(|rect| rect.width() >= 4 && rect.height() >= 4)
+            .or_else(|| {
+                state.hover.current().filter(|rect| rect.contains(point))
+                    .or_else(|| hit_test(frame, point).map(|window| window.bounds))
+            });
+        state.draft = None;
+        state.hover = HoverPreview::default();
+        state.hover_point = None;
+        if let Some(crop) = crop {
+            let rect = WinRect { left: crop.left, top: crop.top, right: crop.right, bottom: crop.bottom };
+            let mut info = MonitorInfo {
+                size: size_of::<MonitorInfo>() as u32,
+                monitor: WinRect::default(),
+                work: WinRect::default(),
+                flags: 0,
+            };
+            let monitor = unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST) };
+            let monitor_bounds = if unsafe { GetMonitorInfoW(monitor, &mut info) } != 0 {
+                Rect {
+                    left: info.monitor.left, top: info.monitor.top,
+                    right: info.monitor.right, bottom: info.monitor.bottom,
+                }.intersection(bounds).unwrap_or(bounds)
+            } else {
+                bounds
+            };
+            state.editor = Some(EditView::new(crop, monitor_bounds));
+        }
+        true
     });
-    unsafe { ReleaseCapture(); InvalidateRect(hwnd, null(), 0); }
+    if changed {
+        unsafe { ReleaseCapture(); InvalidateRect(hwnd, null(), 0); }
+        update_overlay_cursor();
+    }
 }
 
 unsafe extern "system" fn overlay_proc(hwnd: Hwnd, message: u32, w: Wparam, l: Lparam) -> Lresult {
@@ -1667,7 +1861,16 @@ unsafe extern "system" fn overlay_proc(hwnd: Hwnd, message: u32, w: Wparam, l: L
         WM_SETCURSOR if (l as u16) == 1 => { update_overlay_cursor(); 1 }
         WM_LBUTTONDOWN => { mouse_down(hwnd, l); 0 }
         WM_LBUTTONUP => { mouse_up(hwnd, l); 0 }
-        WM_KEYDOWN if w == VK_RETURN => { finish_capture(); 0 }
+        WM_CAPTURECHANGED => { cancel_drag(hwnd); 0 }
+        WM_KEYDOWN if w == VK_RETURN => { finish_capture(false); 0 }
+        WM_KEYDOWN if w == VK_TAB => {
+            let changed = APP.with(|cell| {
+                let mut state = cell.borrow_mut();
+                state.editor.is_none() && state.drag_anchor.is_none() && state.hover.next()
+            });
+            if changed { InvalidateRect(hwnd, null(), 0); }
+            0
+        }
         WM_KEYDOWN if (w == VK_Z || w == VK_Y) && GetKeyState(VK_CONTROL) < 0 => {
             APP.with(|cell| {
                 if w == VK_Z { cell.borrow_mut().history.undo(); }
@@ -1694,7 +1897,6 @@ fn tray_data(main: Hwnd, fallback: bool) -> NotifyIconData {
     data.id = 1;
     data.flags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     data.callback = WM_APP_TRAY;
-    data.icon = unsafe { LoadIconW(0, 32512usize as *const u16) };
     let tooltip = if fallback { "RustShot - Ctrl+Shift+A" } else { "RustShot - Alt+A" };
     for (target, c) in data.tip.iter_mut().zip(tooltip.encode_utf16()) { *target = c; }
     data
@@ -1834,9 +2036,11 @@ fn show_tray_menu(hwnd: Hwnd) {
             1 => start_capture(),
             2 => match output_folder() {
                 Ok(folder) => {
-                    let _ = fs::create_dir_all(&folder);
-                    let path = utf16(&folder.to_string_lossy());
-                    ShellExecuteW(hwnd, null(), path.as_ptr(), null(), null(), SW_SHOW);
+                    let path = utf16(&folder);
+                    let result = ShellExecuteW(hwnd, null(), path.as_ptr(), null(), null(), SW_SHOW);
+                    if result <= 32 {
+                        alert(hwnd, &format!("Cannot open screenshot folder (ShellExecuteW: {result})."));
+                    }
                 }
                 Err(err) => alert(hwnd, &format!("Cannot open screenshot folder: {err}")),
             },
@@ -1868,11 +2072,13 @@ fn show_tray_menu(hwnd: Hwnd) {
 unsafe extern "system" fn main_proc(hwnd: Hwnd, message: u32, _w: Wparam, l: Lparam) -> Lresult {
     match message {
         WM_HOTKEY => { start_capture(); 0 }
+        uia::CONTROLS_READY => { controls_ready(); 0 }
         WM_APP_TRAY if l as u32 == WM_RBUTTONUP || l as u32 == WM_CONTEXTMENU => { show_tray_menu(hwnd); 0 }
         WM_APP_TRAY if l as u32 == WM_LBUTTONUP => { start_capture(); 0 }
         WM_DISPLAYCHANGE | WM_DPICHANGED => { close_overlay(); 0 }
         WM_DESTROY => {
             close_overlay();
+            APP.with(|cell| { cell.borrow_mut().uia = None; });
             UnregisterHotKey(hwnd, 1);
             let fallback = APP.with(|s| s.borrow().fallback_hotkey);
             let mut data = tray_data(hwnd, fallback);
@@ -1897,7 +2103,8 @@ pub fn run() {
         let main_class = utf16("RustShotMain");
         let overlay_class = utf16("RustShotOverlay");
         let main_wc = WndClass { style: 0, wndproc: Some(main_proc), cls_extra: 0, wnd_extra: 0,
-            instance: inst, icon: 0, cursor: LoadCursorW(0, 32512usize as *const u16), background: 0,
+            instance: inst, icon: LoadIconW(inst, APP_ICON_RESOURCE as *const u16),
+            cursor: LoadCursorW(0, 32512usize as *const u16), background: 0,
             menu_name: null(), class_name: main_class.as_ptr() };
         let overlay_wc = WndClass { wndproc: Some(overlay_proc), cursor: LoadCursorW(0, 32515usize as *const u16),
             class_name: overlay_class.as_ptr(), ..main_wc };
@@ -1922,11 +2129,17 @@ pub fn run() {
             true
         } else { false };
         APP.with(|s| s.borrow_mut().fallback_hotkey = fallback);
+        // A shared lookup can reuse the window-class icon at its larger size.
+        let tray_icon = LoadImageW(inst, APP_ICON_RESOURCE as *const u16,
+            IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
         let mut data = tray_data(hwnd, fallback);
+        data.icon = if tray_icon != 0 { tray_icon } else { LoadIconW(0, 32512usize as *const u16) };
         if Shell_NotifyIconW(NIM_ADD, &mut data) == 0 {
             alert(hwnd, "Unable to add system tray icon.");
+            if tray_icon != 0 { DestroyIcon(tray_icon); }
             DestroyWindow(hwnd); CloseHandle(mutex); return;
         }
+        APP.with(|cell| { cell.borrow_mut().uia = uia::Worker::start(hwnd).ok(); });
         ShowWindow(hwnd, SW_HIDE);
         let mut msg: Msg = zeroed();
         while GetMessageW(&mut msg, 0, 0, 0) > 0 {
@@ -1939,6 +2152,7 @@ pub fn run() {
             let mut app = cell.borrow_mut();
             for writer in app.writers.drain(..) { let _ = writer.join(); }
         });
+        if tray_icon != 0 { DestroyIcon(tray_icon); }
         CloseHandle(mutex);
     }
 }

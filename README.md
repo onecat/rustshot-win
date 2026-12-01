@@ -2,38 +2,36 @@
 
 Lightweight **native Rust screenshot utility for Windows 11 x64**, with a workflow inspired by desktop WeChat screenshot selection. No Electron, WebView, cloud upload, telemetry, or administrator access is required.
 
-> **Current status: v0.8.0 developer preview** — Windows x64 CI compiling, linting, and unit tests are passing; **Windows 11 interactive QA is still required**. This is not yet a complete WeChat screenshot replacement.
+> **Current release: v0.9.0** for Windows 11 x64. [Download the portable ZIP](https://github.com/onecat/rustshot-win/releases/latest).
 
-## Implemented through v0.8.0
+## Current features
 
 - Single-instance notification area app, `Alt+A` global shortcut (falls back to `Ctrl+Shift+A` if occupied).
 - Take a frozen desktop snapshot **before** displaying the darkened overlay; v0.4 uses a single full-desktop BGRA buffer plus an `AlphaBlend` 1×1 black source instead of keeping a second full-sized darkened BGRA image.
-- Hover-detect top-level visible windows, click to select one, or drag to create an arbitrary selection.
-- Drag the selected region to move; **8 handles** let you resize every edge and corner.
-- **v0.5 icon-based native floating toolbar** visually inspired by desktop WeChat 4.x: white rounded background, thin gray outline and shadow, monochrome vector icons, section separators, subtle green active state, hover background and Chinese hover tips, red Cancel and green Finish. Buttons are aligned at the bottom-right of the selection with automatic above-selection fallback.
-- 11 real toolbar actions: Rectangle / Ellipse / Arrow / Pen / Mosaic / Text / Select / Undo / Redo / Cancel / Finish. Tooltips are informational only; unsupported actions are intentionally not displayed.
+- Hover a visible window to preview selectable panes and controls exposed through Windows UI Automation. Press `Tab` to cycle the regions at the pointer, including the whole window. Click to lock the preview or drag to select an arbitrary area.
+- Releasing the mouse locks the crop and opens a centered editing preview. Large crops scale to fit the monitor, and PNG and clipboard output use the original crop dimensions.
+- **v0.5 icon-based native floating toolbar** visually inspired by desktop WeChat 4.x: white rounded background, thin gray outline and shadow, monochrome vector icons, section separators, subtle green active state, hover background and Chinese hover tips, red Cancel and green Finish. The toolbar is centered below the image when space permits.
+- The toolbar has 10 buttons in both layouts: Rectangle, Ellipse, Arrow, Pen, Mosaic, Text, Undo, Save and Finish, Cancel, and Finish.
 - Draw annotation overlays with non-destructive history. `Ctrl+Z` and `Ctrl+Y` undo/redo.
 - Text uses a native Unicode input control with Windows IME support: click within the selected area, type, press **Enter** to commit or **Esc** to cancel. Labels are drawn onto both PNG and clipboard output using GDI.
 - Pixelated mosaic: drag a rectangle over sensitive details. 12×12 physical-pixel averaging; rectangles clip strictly inside the selected region.
 - Per-user **Start with Windows** on/off option in the tray right-click menu, stored in `HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run` with no administrator permission required; **disabled by default**.
-- On Finish or Enter, rasterize completed annotations into the cropped BGRA screenshot, copy `CF_DIB` to the Windows clipboard, and auto-save a timestamped PNG to **Pictures/RustShot**.
+- On Finish or Enter, rasterize completed annotations into the cropped BGRA screenshot, copy `CF_DIB` to the Windows clipboard, and auto-save a timestamped PNG to the **RustShot** folder next to **RustShot.exe**.
 - Right-click or Esc cancels. Tray menu: capture, open output folder, exit.
 - Full virtual-desktop signed coordinates, process Per-Monitor-V2 DPI awareness, clipping of selection/annotations, limited temporary files and atomic save.
-- v0.4 uses 32-bit virtual-screen cursor coordinates from `GetCursorPos` instead of relying solely on truncated Win32 16-bit mouse `LPARAM` coordinates. The selection overlay closes on DPI/display changes and attempts to restore the previously active window after capture/cancel.
+- Mouse actions use the position recorded with the event. Large desktops that exceed the Win32 message coordinate range use `GetCursorPos`. The selection overlay closes on DPI/display changes and attempts to restore the previously active window after capture/cancel.
 - PNG saves use a bounded-memory, dependency-free streamed zlib-stored-block writer with chunk CRC and full multi-block round-trip unit tests. It does **not** compress the image to a smaller file. This removes large temporary RGB and zlib buffers.
 - Concurrent full-resolution PNG writers are capped at **two**. If screenshots are taken faster than they can be saved, the next save waits for the oldest rather than accumulating unbounded pixel buffers.
-- Dependency-free, native Win32/GDI implementation, no third-party Rust crates.
+- Native Win32/GDI capture and editing with Microsoft's Rust bindings for Windows UI Automation.
 
 ### Keyboard / mouse quick start
 
-1. Extract the **single** `RustShot.exe` from the workflow's `RustShot-v0.8.0-win-x64-portable` ZIP (or build it yourself) and start it.
+1. Extract `RustShot.exe` from the portable ZIP on [GitHub Releases](https://github.com/onecat/rustshot-win/releases/latest), then start it.
 2. Press `Alt+A` (or fallback `Ctrl+Shift+A`).
-3. Drag a screenshot rectangle or click a highlighted window.
-4. Drag the green handles to resize; drag inside the selected area to move.
-5. Use the responsive **icon toolbar** beside the selection (V returns to selection mode). Hover for Chinese tooltips; left group contains drawing tools, middle contains undo/redo, last two buttons are red Cancel and green Finish. For text, click once inside the selected area and enter text. `Ctrl+Z`/`Ctrl+Y` for history.
-6. Press Enter or select **完成**. PNG is saved automatically and clipboard is populated independently. Esc/right-click cancels.
-
-**Note:** Moving or resizing the selection currently clears annotation history to prevent annotations being silently repositioned outside their original screen coordinates. Save your desired crop before drawing.
+3. Drag a screenshot rectangle or click the highlighted region. While hovering, use `Tab` to cycle available controls and the whole window.
+4. Release the mouse to lock the crop and center the image. Press Esc and start a new capture to pick a different area.
+5. Use the responsive **icon toolbar** beside the selection (V clears the active annotation tool). Hover for Chinese tooltips; left group contains drawing tools, middle contains undo and save, last two buttons are red Cancel and green Finish. For text, click once inside the selected area and enter text. `Ctrl+Z`/`Ctrl+Y` for history.
+6. Press Enter or select **完成** to use the tray's auto-save and auto-copy settings. Select **保存并完成** to write a PNG even when auto-save is off. Esc/right-click cancels.
 
 ## Building and testing
 
@@ -54,14 +52,13 @@ GitHub Actions builds with a `windows-2022` runner. A green CI run proves build,
 
 ### v0.8.0 — selection, annotation and input hardening
 
-This version improves only **existing RustShot features**. No implementation work on emoji, OCR, translation, scrolling capture, pinning or sharing. Those gray icons remain disabled.
+The selected crop locks on mouse release. The editor appears on the monitor that contains the largest part of the crop. Annotation coordinates map back to the original pixels at any preview size.
 
-- Moving a capture selection **no longer wipes annotations**. Each committed item and redo-history item translates with the *actual clamped* crop movement. Works with negative monitor coordinates and edge clamping.
-- Resizing a capture selection retains annotations in original desktop coordinates. Final export clips them to the new crop, and Undo/Redo history survives resizing.
+The floating toolbar shows the same 10 controls in both layouts and is 640×68 physical pixels at full size or 512×54 in compact mode. The six inactive icons were removed.
+
 - Mosaic previews rebuild earlier vector/text annotation layers inside the mosaic region before pixelation. This avoids overwriting earlier edits with stale original pixels when a mosaic overlays an existing drawing.
 - Fixed the one-anchor text preview bug: committed Chinese/English text previously could be invisible until export, because the GDI preview unconditionally required two points. The preview check is now unit-tested.
 - Native text input uses the same font family/height as exported annotations. The Win32 EDIT control's temporary HFONT is freed after accepting or canceling text, including on overlay closure.
-- Native resize/move/hand cursors communicate selection handles, crop dragging and toolbar actions. No new background listeners, image engines or process dependencies.
 - Retains the non-flickering v0.4.1 backbuffer, current five colors, three widths, auto-save/copy flags and existing screenshot shortcuts.
 
 Manual Windows 11 QA is still necessary for keyboard/IME, cursor glyphs, mixed DPI, multi-monitor and actual image-to-preview pixel consistency. See `docs/v0.8-qa-matrix.md`.
@@ -131,15 +128,16 @@ Visual references are taken from published desktop WeChat 4.x screenshots, **not
 - No installer, in-app configuration, signature, or automated updater yet.
 - The new PNG exporter streams valid *stored* PNG/zlib blocks using bounded buffers; output files remain larger than typical compressed PNG images. This is a peak-memory optimization, **not a file-size optimization**.
 - The new `AlphaBlend`-based black overlay requires Windows 11 driver testing; unsupported drivers may show a poorly dimmed image.
-- Windows 11 manual smoke testing and memory benchmarking remain required before labeling a release as stable.
+- Mixed-DPI displays, some app-specific UI Automation trees, and long-running memory use still need broader Windows 11 testing.
 
 ## Architecture
 
-`src/windows.rs` — Win32 hotkey/tray, GDI capture, overlay painting, window detection and lifecycle.  
-`src/geometry.rs` — signed half-open rectangle geometry.  
-`src/selection.rs` — eight resize handles and bounded resizing.  
-`src/annotations.rs` — annotation tools, history, mosaic and independent BGRA rasterization.  
-`src/png.rs` — minimal streamed-format PNG encoder.
+- `src/windows.rs` handles Win32 hotkeys, the tray, GDI capture, overlay painting, and window detection.
+- `src/geometry.rs` defines signed half-open rectangles.
+- `src/selection.rs` centers the editor and maps preview coordinates to source pixels.
+- `src/uia.rs` queries visible control bounds for the current window on a background thread.
+- `src/annotations.rs` holds annotation history and rasterizes into BGRA pixels.
+- `src/png.rs` encodes PNG files.
 
 Project requirements and test checklist: [development plan](docs/development-plan.md), [UI specification](docs/UI-spec.md), [capture backend ADR](docs/ADR-001-capture-backend.md), [v0.4 backend decision](docs/ADR-002-capture-backends-v04.md), [v0.4 Windows acceptance tests](docs/v0.4-qa-matrix.md).
 

@@ -57,14 +57,6 @@ impl Rect {
             bottom: self.bottom.saturating_add(dy),
         }
     }
-
-    pub fn clamp_inside(self, bounds: Rect) -> Self {
-        let width = self.width().min(bounds.width());
-        let height = self.height().min(bounds.height());
-        let left = self.left.clamp(bounds.left, bounds.right.saturating_sub(width));
-        let top = self.top.clamp(bounds.top, bounds.bottom.saturating_sub(height));
-        Self { left, top, right: left + width, bottom: top + height }
-    }
 }
 
 #[cfg(test)]
@@ -85,13 +77,5 @@ mod tests {
         let b = Rect { left: 90, top: 50, right: 300, bottom: 200 };
         assert_eq!(a.intersection(b).unwrap(), Rect { left: 90, top: 50, right: 100, bottom: 100 });
         assert_eq!(a.intersection(Rect { left: 100, top: 0, right: 200, bottom: 200 }), None);
-    }
-
-    #[test]
-    fn moving_stays_inside_virtual_desktop() {
-        let bounds = Rect { left: -1920, top: -50, right: 1920, bottom: 1080 };
-        let result = Rect { left: 1800, top: 900, right: 2100, bottom: 1300 }.clamp_inside(bounds);
-        assert_eq!((result.right, result.bottom), (1920, 1080));
-        assert_eq!((result.width(), result.height()), (300, 400));
     }
 }

@@ -18,8 +18,8 @@
 - Verify tray icon appears and no top-level window shows during idle.
 - With WeChat open and Alt+A occupied, verify fallback Ctrl+Shift+A.
 - Capture part of desktop and paste directly into Paint; compare pixel alignment.
-- Verify one PNG is created in *Pictures\\RustShot*, even when clipboard unavailable.
+- Verify one PNG is created in the `RustShot` folder next to `RustShot.exe`, even when clipboard unavailable.
 - Cancel a second capture and verify there is no new image.
-- Drag from right/bottom to top/left; test a secondary monitor placed left of primary.
+- Drag from right/bottom to top/left on a secondary monitor placed left of primary. Confirm the crop locks on release and the centered preview exports at its original dimensions.
 - Check output doesn't contain overlay toolbar/selection border.
 - Kill / restart app and verify no stale topmost window remains.
